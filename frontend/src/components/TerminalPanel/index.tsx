@@ -34,11 +34,21 @@ import {
   LoadingOutlined,
   ClockCircleFilled,
   ThunderboltFilled,
+  SafetyOutlined,
+  UserOutlined,
 } from '@ant-design/icons';
-import { serversApi, executeApi, templatesApi } from '@/services/api';
+import { serversApi, executeApi, templatesApi, approvalApi } from '@/services/api';
 import { wsService } from '@/services/websocket';
 import { useAppStore } from '@/store';
-import type { ServerConfig, ScriptTemplate } from '@/types';
+import type {
+  ServerConfig,
+  ScriptTemplate,
+  RiskAssessment,
+  ApprovalRequest,
+  CommandExecuteRequest,
+  ScriptExecuteRequest,
+} from '@/types';
+import RiskConfirmModal from '../RiskConfirmModal';
 
 const { TextArea } = Input;
 const { Option } = Select;
@@ -253,6 +263,15 @@ const TerminalPanel: React.FC = () => {
   const [executing, setExecuting] = useState(false);
   const [activeTaskKey, setActiveTaskKey] = useState<string | null>(null);
 
+  const [requester, setRequester] = useState<string>(localStorage.getItem('currentUser') || 'user1');
+  const [reason, setReason] = useState<string>('');
+  const [riskModal, setRiskModal] = useState<{
+    open: boolean;
+    assessment: RiskAssessment | null;
+    pendingRequest: CommandExecuteRequest | ScriptExecuteRequest | null;
+  }>({ open: false, assessment: null, pendingRequest: null });
+  const [submittingApproval, setSubmittingApproval] = useState(false);
+
   useEffect(() => {
     serversApi.list().then(setServers).catch(() => {});
     templatesApi.list().then(setTemplates).catch(() => {});
@@ -276,39 +295,15 @@ const TerminalPanel: React.FC = () => {
     };
   }, [outputList.map(o => o[0]).join(',')]);
 
-  const handleExecute = async () => {
-    if (selectedServerIds.length === 0) {
-      message.warning('请先选择目标服务器');
-      return;
-    }
-
+  const doDirectExecute = async (req: CommandExecuteRequest | ScriptExecuteRequest) => {
     setExecuting(true);
     try {
       let results;
       if (mode === 'command') {
-        if (!command.trim()) {
-          message.warning('请输入要执行的命令');
-          return;
-        }
-        results = await executeApi.command({
-          server_ids: selectedServerIds,
-          command,
-          timeout,
-        });
+        results = await executeApi.command(req as CommandExecuteRequest);
       } else {
-        if (!scriptContent.trim()) {
-          message.warning('请输入脚本内容');
-          return;
-        }
-        results = await executeApi.script({
-          server_ids: selectedServerIds,
-          script_content: scriptContent,
-          script_name: scriptName || 'script.sh',
-          interpreter,
-          timeout,
-        });
+        results = await executeApi.script(req as ScriptExecuteRequest);
       }
-
       addActiveTasks(results);
       const firstId = results[0]?.task_id;
       if (firstId) {
@@ -320,6 +315,90 @@ const TerminalPanel: React.FC = () => {
       message.error('执行失败: ' + (e.response?.data?.detail || e.message));
     } finally {
       setExecuting(false);
+    }
+  };
+
+  const handleRiskConfirm = async () => {
+    if (!riskModal.pendingRequest || !riskModal.assessment) return;
+    const req = riskModal.pendingRequest;
+
+    if (riskModal.assessment.requires_approval) {
+      setSubmittingApproval(true);
+      try {
+        let approval: ApprovalRequest;
+        if (mode === 'command') {
+          approval = await approvalApi.createCommandApproval(req as CommandExecuteRequest);
+        } else {
+          approval = await approvalApi.createScriptApproval(req as ScriptExecuteRequest);
+        }
+        message.success(
+          `已提交审批申请（${approval.approval_steps.length}级审批），审批通过后将自动执行`
+        );
+      } catch (e: any) {
+        message.error('提交审批失败: ' + (e.response?.data?.detail || e.message));
+      } finally {
+        setSubmittingApproval(false);
+        setRiskModal({ open: false, assessment: null, pendingRequest: null });
+      }
+    } else {
+      setRiskModal({ open: false, assessment: null, pendingRequest: null });
+      doDirectExecute(req);
+    }
+  };
+
+  const handleExecute = async () => {
+    if (selectedServerIds.length === 0) {
+      message.warning('请先选择目标服务器');
+      return;
+    }
+    if (!requester.trim()) {
+      message.warning('请填写申请人');
+      return;
+    }
+
+    localStorage.setItem('currentUser', requester);
+
+    let request: CommandExecuteRequest | ScriptExecuteRequest;
+    let assessment: RiskAssessment;
+
+    try {
+      if (mode === 'command') {
+        if (!command.trim()) {
+          message.warning('请输入要执行的命令');
+          return;
+        }
+        request = {
+          server_ids: selectedServerIds,
+          command,
+          timeout,
+          requester,
+          reason,
+        };
+        assessment = await approvalApi.assessCommand(request);
+      } else {
+        if (!scriptContent.trim()) {
+          message.warning('请输入脚本内容');
+          return;
+        }
+        request = {
+          server_ids: selectedServerIds,
+          script_content: scriptContent,
+          script_name: scriptName || 'script.sh',
+          interpreter,
+          timeout,
+          requester,
+          reason,
+        };
+        assessment = await approvalApi.assessScript(request);
+      }
+
+      setRiskModal({
+        open: true,
+        assessment,
+        pendingRequest: request,
+      });
+    } catch (e: any) {
+      message.error('风险评估失败: ' + (e.response?.data?.detail || e.message));
     }
   };
 
@@ -464,29 +543,57 @@ const TerminalPanel: React.FC = () => {
 
               <Divider style={{ margin: '16px 0' }} />
 
-              <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
-                <Button onClick={() => {
-                  const running = outputList.some(([, o]) => o.status === 'running' || o.status === 'pending');
-                  if (!running && outputList.length > 0) {
-                    outputList.forEach(([id]) => clearTask(id));
-                    setActiveTaskKey(null);
-                    message.success('已清空输出');
-                  } else if (running) {
-                    message.warning('仍有任务执行中，请等待完成后清除');
-                  }
-                }}>
-                  清空全部输出
-                </Button>
-                <Button
-                  type="primary"
-                  size="large"
-                  icon={<PlayCircleOutlined />}
-                  onClick={handleExecute}
-                  loading={executing}
-                  disabled={selectedServerIds.length === 0}
-                >
-                  执行任务 ({selectedServerIds.length}台)
-                </Button>
+              <Space direction="vertical" style={{ width: '100%' }} size="middle">
+                <Row gutter={12}>
+                  <Col span={12}>
+                    <div style={{ fontSize: 12, color: '#666', marginBottom: 4 }}>
+                      <UserOutlined /> 申请人：
+                    </div>
+                    <Input
+                      size="small"
+                      value={requester}
+                      onChange={e => setRequester(e.target.value)}
+                      placeholder="请输入申请人姓名"
+                      prefix={<UserOutlined />}
+                    />
+                  </Col>
+                  <Col span={12}>
+                    <div style={{ fontSize: 12, color: '#666', marginBottom: 4 }}>
+                      <SafetyOutlined /> 执行原因：
+                    </div>
+                    <Input
+                      size="small"
+                      value={reason}
+                      onChange={e => setReason(e.target.value)}
+                      placeholder="请简要说明执行原因（可选）"
+                    />
+                  </Col>
+                </Row>
+
+                <Space style={{ width: '100%', justifyContent: 'flex-end' }}>
+                  <Button onClick={() => {
+                    const running = outputList.some(([, o]) => o.status === 'running' || o.status === 'pending');
+                    if (!running && outputList.length > 0) {
+                      outputList.forEach(([id]) => clearTask(id));
+                      setActiveTaskKey(null);
+                      message.success('已清空输出');
+                    } else if (running) {
+                      message.warning('仍有任务执行中，请等待完成后清除');
+                    }
+                  }}>
+                    清空全部输出
+                  </Button>
+                  <Button
+                    type="primary"
+                    size="large"
+                    icon={<PlayCircleOutlined />}
+                    onClick={handleExecute}
+                    loading={executing}
+                    disabled={selectedServerIds.length === 0}
+                  >
+                    安全检查并执行 ({selectedServerIds.length}台)
+                  </Button>
+                </Space>
               </Space>
             </Card>
           </Space>
@@ -583,6 +690,18 @@ const TerminalPanel: React.FC = () => {
           </Card>
         </Col>
       </Row>
+
+      <RiskConfirmModal
+        open={riskModal.open}
+        riskAssessment={riskModal.assessment}
+        requester={requester}
+        reason={reason}
+        onRequesterChange={setRequester}
+        onReasonChange={setReason}
+        onConfirm={handleRiskConfirm}
+        onCancel={() => setRiskModal({ open: false, assessment: null, pendingRequest: null })}
+        confirmLoading={submittingApproval}
+      />
     </div>
   );
 };

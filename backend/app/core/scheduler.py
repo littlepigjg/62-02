@@ -29,6 +29,8 @@ class Task:
     status: str = "pending"
     output_callbacks: List[Callable] = field(default_factory=list)
     done_callbacks: List[Callable] = field(default_factory=list)
+    abort_event: threading.Event = field(default_factory=threading.Event)
+    ssh_client_ref: Optional[Any] = None
 
 
 class CommandScheduler:
@@ -52,6 +54,36 @@ class CommandScheduler:
             tasks = [t for t in tasks if t.server_id == server_id]
         tasks.sort(key=lambda t: t.start_time, reverse=True)
         return tasks[:limit]
+
+    def abort_task(self, task_id: str) -> bool:
+        task = self.get_task(task_id)
+        if not task:
+            return False
+        if task.status not in ("running", "pending"):
+            return False
+
+        task.abort_event.set()
+
+        try:
+            if task.ssh_client_ref and hasattr(task.ssh_client_ref, "close"):
+                task.ssh_client_ref.close()
+        except Exception:
+            pass
+
+        task.status = "aborted"
+        task.exit_code = -130
+        task.stderr += "\n[ABORTED] Task was aborted by user\n"
+        self._trigger_output_callbacks(task, "stderr", "\n[ABORTED] Task was aborted by user\n")
+        task.end_time = datetime.now()
+        self._cleanup_server_task(task.server_id, task.task_id)
+        self._log_task(task)
+        self._trigger_done_callbacks(task)
+        try:
+            self._semaphore.release()
+        except Exception:
+            pass
+
+        return True
 
     def register_output_callback(self, task_id: str, callback: Callable) -> None:
         task = self.get_task(task_id)
@@ -88,14 +120,29 @@ class CommandScheduler:
                 pass
 
     def _run_command_task(self, task: Task, server: ServerConfig, timeout: int, env: Dict[str, str]) -> None:
+        if task.abort_event.is_set():
+            task.status = "aborted"
+            task.exit_code = -130
+            task.end_time = datetime.now()
+            self._cleanup_server_task(task.server_id, task.task_id)
+            self._log_task(task)
+            self._trigger_done_callbacks(task)
+            self._semaphore.release()
+            return
+
         task.status = "running"
         try:
             def stream_cb(stream: str, content: str) -> None:
+                if task.abort_event.is_set():
+                    return
                 if stream == "stdout":
                     task.stdout += content
                 else:
                     task.stderr += content
                 self._trigger_output_callbacks(task, stream, content)
+
+            def abort_checker() -> bool:
+                return task.abort_event.is_set()
 
             exit_code, stdout, stderr = ssh_pool.execute_command(
                 server=server,
@@ -103,9 +150,14 @@ class CommandScheduler:
                 timeout=timeout,
                 env=env,
                 stream_callback=stream_cb,
+                abort_checker=abort_checker,
             )
-            task.exit_code = exit_code
-            task.status = "success" if exit_code == 0 else "failed"
+            if task.abort_event.is_set():
+                task.status = "aborted"
+                task.exit_code = -130
+            else:
+                task.exit_code = exit_code
+                task.status = "success" if exit_code == 0 else "failed"
         except Exception as e:
             task.stderr += f"\n[ERROR] {type(e).__name__}: {str(e)}\n"
             self._trigger_output_callbacks(task, "stderr", f"\n[ERROR] {type(e).__name__}: {str(e)}\n")

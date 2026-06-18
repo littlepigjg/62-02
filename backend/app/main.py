@@ -6,13 +6,14 @@ from .api.servers import router as servers_router
 from .api.executor import router as executor_router
 from .api.templates import router as templates_router
 from .api.logs import router as logs_router
+from .api.approval import router as approval_router
 from .websocket import handle_websocket
 from .config import settings
 
 app = FastAPI(
     title="远程命令执行和脚本管理平台",
-    description="内网SSH批量命令执行、脚本管理、实时输出",
-    version="1.0.0",
+    description="内网SSH批量命令执行、脚本管理、实时输出、命令审计与多级审批",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -30,6 +31,7 @@ async def health_check():
         "status": "ok",
         "servers_loaded": len(settings.servers),
         "ssh_pool_size": settings.ssh_pool_size,
+        "approval_enabled": True,
     }
 
 
@@ -37,6 +39,7 @@ app.include_router(servers_router, prefix="/api")
 app.include_router(executor_router, prefix="/api")
 app.include_router(templates_router, prefix="/api")
 app.include_router(logs_router, prefix="/api")
+app.include_router(approval_router, prefix="/api")
 
 
 @app.websocket("/ws")

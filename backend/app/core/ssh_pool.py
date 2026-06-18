@@ -162,8 +162,10 @@ class SSHConnectionPool:
         timeout: int = 300,
         env: Optional[Dict[str, str]] = None,
         stream_callback: Optional[Callable[[str, str], None]] = None,
+        abort_checker: Optional[Callable[[], bool]] = None,
     ) -> Tuple[int, str, str]:
         conn = self.acquire(server)
+        session = None
         try:
             client = conn.client
             transport = client.get_transport()
@@ -187,9 +189,13 @@ class SSHConnectionPool:
 
             stdout_chunks: list = []
             stderr_chunks: list = []
+            aborted = [False]
 
             def _read_stream(stream, chunks, stream_name):
                 while True:
+                    if abort_checker and abort_checker():
+                        aborted[0] = True
+                        break
                     try:
                         data = stream.read(4096)
                         if not data:
@@ -215,12 +221,28 @@ class SSHConnectionPool:
             stdout_thread.start()
             stderr_thread.start()
 
-            session.recv_exit_status()
+            def _wait_with_abort():
+                while True:
+                    if abort_checker and abort_checker():
+                        aborted[0] = True
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                        return
+                    if session.exit_status_ready():
+                        return
+                    time.sleep(0.1)
+
+            _wait_with_abort()
             stdout_thread.join(timeout=5)
             stderr_thread.join(timeout=5)
 
-            exit_code = session.exit_status
-            session.close()
+            exit_code = -130 if aborted[0] else (session.exit_status if hasattr(session, 'exit_status') else 0)
+            try:
+                session.close()
+            except Exception:
+                pass
 
             return exit_code, "".join(stdout_chunks), "".join(stderr_chunks)
         finally:
